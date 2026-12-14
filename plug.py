@@ -4,6 +4,7 @@ action = None
 BASE = os.path.dirname(__file__) or "."
 KASA_CACHE = os.path.join(BASE, "kasa_cache.json")
 TOKENS_FILE = os.path.join(BASE, "vue_tokens.json")
+CONFIG_FILE = os.path.join(BASE, "config.json")
 
 v = None
 creds = None
@@ -81,47 +82,97 @@ def _broadcasts():
         s.close()
     return sorted(out) or ["255.255.255.255"]
 
-def _routed_hosts():
-    """Addresses on subnets we reach through a gateway other than the default
-    route (e.g. devices on a Pi access point's own subnet). Broadcasts never
-    cross a router, so these have to be swept one address at a time."""
-    import subprocess, ipaddress
-    out = []
+def kasa_gateways():
+    """Hosts (saved with `via HOST`) that have Kasa devices on a network of
+    their own which we can't reach directly, e.g. a Pi running an access point."""
+    return (load_json(CONFIG_FILE) or {}).get("kasa_via") or []
+
+def add_gateway(host):
+    cfg = load_json(CONFIG_FILE) or {}
+    if host not in cfg.setdefault("kasa_via", []):
+        cfg["kasa_via"].append(host)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+
+# Runs on the gateway: broadcast the Kasa query on every interface except the
+# one holding its default route, and print the addresses that answer.
+_REMOTE_SCAN = r"""
+import socket, struct, fcntl, json, time
+skip = {"lo"}
+for line in open("/proc/net/route").read().splitlines()[1:]:
+    f = line.split()
+    if f[1] == "00000000":
+        skip.add(f[0])
+key, pkt = 171, bytearray()
+for b in b'{"system":{"get_sysinfo":{}}}':
+    key ^= b
+    pkt.append(key)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.settimeout(0.2)
+targets = []
+for _i, name in socket.if_nameindex():
+    if name in skip:
+        continue
     try:
-        routes = json.loads(subprocess.run(["ip", "-j", "-4", "route"], capture_output=True, text=True, timeout=2).stdout)
-        for r in routes:
-            if r.get("gateway") and r.get("dst") != "default":
-                net = ipaddress.ip_network(r["dst"], strict=False)
-                if net.num_addresses <= 1024:
-                    out += [str(h) for h in net.hosts()]
+        targets.append(socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8919, struct.pack("256s", name.encode()))[20:24]))
     except Exception:
         pass
-    return out
-
-async def _sweep(hosts, wait=1.0):
-    """Unicast the legacy Kasa discovery query (UDP 9999) at every host and
-    return the addresses that answer."""
-    if not hosts:
-        return set()
-    key, pkt = 171, bytearray()
-    for b in b'{"system":{"get_sysinfo":{}}}':
-        key ^= b
-        pkt.append(key)
-    seen = set()
-    class Proto(asyncio.DatagramProtocol):
-        def datagram_received(self, data, addr):
-            seen.add(addr[0])
-        def error_received(self, exc):
+seen = set()
+for _ in range(3):
+    for t in targets:
+        try:
+            s.sendto(bytes(pkt), (t, 9999))
+        except Exception:
             pass
-    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Proto, local_addr=("0.0.0.0", 0))
+    end = time.time() + 0.6
+    while time.time() < end:
+        try:
+            seen.add(s.recvfrom(4096)[1][0])
+        except socket.timeout:
+            pass
+print(json.dumps(sorted(seen)))
+"""
+
+def gateway_scan(gw):
+    """Addresses of Kasa devices on the gateway's own networks."""
+    import subprocess
     try:
-        for _ in range(2):
-            for h in hosts:
-                transport.sendto(bytes(pkt), (h, 9999))
-            await asyncio.sleep(wait / 2)
-    finally:
-        transport.close()
-    return seen
+        r = subprocess.run(_SSH + [gw, "python3", "-"], input=_REMOTE_SCAN, capture_output=True, text=True, timeout=20)
+        return json.loads(r.stdout)
+    except Exception:
+        print(f"  warning: could not scan for kasa devices via {gw} (needs key-based ssh and python3 there)", file=sys.stderr)
+        return []
+
+def gateway_tunnel(gw, forwards):
+    """(Re)start a background ssh to the gateway that forwards a local port to
+    each device behind it. It lingers for 10 minutes so repeat runs are fast."""
+    import subprocess
+    sock = os.path.join(BASE, f".via-{gw}.sock")
+    null = subprocess.DEVNULL
+    subprocess.run(_SSH + ["-S", sock, "-O", "exit", gw], stdin=null, stdout=null, stderr=null)
+    args = _SSH + ["-f", "-N", "-M", "-S", sock, "-o", "ControlPersist=600", "-o", "ExitOnForwardFailure=yes"]
+    for port, ip in forwards.items():
+        args += ["-L", f"127.0.0.1:{port}:{ip}:9999"]
+    try:
+        return subprocess.run(args + [gw], stdin=null, stdout=null, stderr=null, timeout=20).returncode == 0
+    except Exception:
+        return False
+
+def _free_port(taken):
+    import socket
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in taken:
+            taken.add(port)
+            return port
+
+def _real_host(d):
+    return (getattr(d, "_via", None) or {}).get("host") or d.host
 
 def discover_kasa(force_rescan=False):
     async def run():
@@ -130,12 +181,13 @@ def discover_kasa(force_rescan=False):
         kasa_creds = (load_json(os.path.join(BASE, "keys.json")) or {}).get("tplink_kasa") or {}
         if kasa_creds:
             _kasa_cred = Credentials(username=kasa_creds["username"], password=kasa_creds["password"])
-        by_type = lambda d: (0 if "Plug" in str(d.device_type) else 1, [int(p) for p in d.host.split(".")])
+        by_type = lambda d: (0 if "Plug" in str(d.device_type) else 1, [int(p) for p in _real_host(d).split(".")])
         # Fast path: ask the hosts we already know about directly. Each answers
         # in ~100ms, whereas a broadcast always burns its whole window. If any
         # of them is missing, fall through to the broadcast to re-learn the LAN.
         # New devices are picked up by a rescan (r).
-        cached = [d["host"] for d in load_json(KASA_CACHE) or [] if d.get("host")]
+        entries = [e for e in load_json(KASA_CACHE) or [] if e.get("host")]
+        cached = [e["host"] for e in entries if not e.get("via")]
         async def probe(host):
             try:
                 dev = await Discover.discover_single(host, credentials=_kasa_cred, discovery_timeout=1)
@@ -144,14 +196,37 @@ def discover_kasa(force_rescan=False):
                 return dev
             except Exception:
                 return None
-        if cached and not force_rescan:
-            devs = await asyncio.gather(*(probe(h) for h in cached))
+        async def via_connect(e):
+            # Device behind a gateway: talk to it through the ssh-forwarded port.
+            try:
+                dev = await Device.connect(config=DeviceConfig(host="127.0.0.1", port_override=e["port"], timeout=5))
+                await dev.disconnect()  # the socket is tied to this event loop
+                dev._via = {k: e[k] for k in ("host", "via", "port")}
+                return dev
+            except Exception:
+                return None
+        def tunnel(gw, ents):
+            return asyncio.to_thread(gateway_tunnel, gw, {e["port"]: e["host"] for e in ents if e.get("via") == gw})
+        if entries and not force_rescan:
+            ask = lambda e: via_connect(e) if e.get("via") else probe(e["host"])
+            devs = await asyncio.gather(*(ask(e) for e in entries))
+            # A via device that didn't answer usually just means the tunnel
+            # has expired: bring it back up and ask those again.
+            down = {e["via"] for e, d in zip(entries, devs) if d is None and e.get("via")}
+            if down:
+                await asyncio.gather(*(tunnel(gw, entries) for gw in down))
+                redo = [i for i, e in enumerate(entries) if e.get("via") in down]
+                for i, d in zip(redo, await asyncio.gather(*(via_connect(entries[i]) for i in redo))):
+                    devs[i] = d
             if all(devs):
                 return sorted(devs, key=by_type)
         # Broadcast enumerate the plug IPs. A forced rescan (r) uses a longer
         # window to sweep the subnet more thoroughly.
         timeout = 5 if force_rescan else 2
-        swept, *results = await asyncio.gather(_sweep(_routed_hosts()), *(
+        gws = kasa_gateways()
+        async def scan_gateways():
+            return await asyncio.gather(*(asyncio.to_thread(gateway_scan, gw) for gw in gws))
+        behind, *results = await asyncio.gather(scan_gateways(), *(
             Discover.discover(target=t, discovery_timeout=timeout, discovery_packets=4)
             for t in _broadcasts()
         ), return_exceptions=True)
@@ -165,11 +240,10 @@ def discover_kasa(force_rescan=False):
                 if "Plug" not in dt and "Bulb" not in dt:
                     continue
                 found.setdefault(d.host, d)
-        # Ask directly: hosts behind another router (swept), hosts we knew
-        # about that the broadcast happened to miss, and hosts whose broadcast
-        # reply carried no name. A direct query returns full info.
-        extra = (set() if isinstance(swept, Exception) else swept) | set(cached)
-        extra |= {h for h, d in found.items() if not getattr(d, "alias", None)}
+        # Ask directly: hosts we knew about that the broadcast happened to
+        # miss, and hosts whose broadcast reply carried no name. A direct
+        # query returns full info.
+        extra = set(cached) | {h for h, d in found.items() if not getattr(d, "alias", None)}
         extra = sorted(extra)
         for h, d in zip(extra, await asyncio.gather(*(probe(h) for h in extra))):
             dt = str(getattr(d, "device_type", ""))
@@ -188,9 +262,20 @@ def discover_kasa(force_rescan=False):
                 except Exception:
                     return found[host]
             found = dict(zip(found, await asyncio.gather(*(conn(h) for h in found))))
-        devices = sorted(found.values(), key=by_type)
+        # Devices behind a saved gateway: give each a local port (kept stable
+        # across rescans), tunnel to them, and connect through the tunnel.
+        ports = {(e["via"], e["host"]): e["port"] for e in entries if e.get("via")}
+        taken = set(ports.values())
+        via_entries = [
+            {"host": ip, "via": gw, "port": ports.get((gw, ip)) or _free_port(taken)}
+            for gw, ips in zip(gws, [] if isinstance(behind, Exception) else behind) for ip in ips
+        ]
+        await asyncio.gather(*(tunnel(gw, via_entries) for gw in {e["via"] for e in via_entries}))
+        via_devs = [d for d in await asyncio.gather(*(via_connect(e) for e in via_entries))
+                    if d is not None and ("Plug" in str(d.device_type) or "Bulb" in str(d.device_type))]
+        devices = sorted(list(found.values()) + via_devs, key=by_type)
         with open(KASA_CACHE, "w") as f:
-            json.dump([{"host": d.host, "alias": d.alias} for d in devices], f, indent=2)
+            json.dump([{**(getattr(d, "_via", None) or {"host": d.host}), "alias": d.alias} for d in devices], f, indent=2)
         return devices
     return asyncio.run(run())
 
@@ -205,6 +290,12 @@ def parse_namespace(argv):
 
 argv = list(sys.argv[1:])
 namespace = parse_namespace(argv)
+new_gateway = False
+if "--via" in argv:
+    i = argv.index("--via")
+    add_gateway(argv[i + 1])
+    del argv[i:i + 2]
+    new_gateway = True
 
 def collect_devices(rescan=False):
     async def run():
@@ -223,7 +314,7 @@ def collect_devices(rescan=False):
         return kasa_devs + vue_devs
     return asyncio.run(run())
 
-active = collect_devices()
+active = collect_devices(rescan=new_gateway)
 
 def toggle(which, action):
     kind, obj = active[which]
@@ -233,7 +324,7 @@ def toggle(which, action):
     else:
         from kasa import Device, DeviceConfig  # lazy
         async def _toggle():
-            if _kasa_cred is None:
+            if _kasa_cred is None or getattr(obj, "_via", None):
                 dev, own = obj, False
             else:
                 # Discovery objects are bound to a closed event loop, so reconnect
@@ -247,8 +338,8 @@ def toggle(which, action):
                 else:
                     await (dev.turn_on() if action == 'on' else dev.turn_off())
             finally:
-                if own:
-                    await dev.disconnect()
+                # also for reused objects: their socket is tied to this loop
+                await dev.disconnect()
         asyncio.run(_toggle())
 
 def close_kasa():
@@ -275,10 +366,16 @@ def rescanner():
 def process(i):
     global action
     if i.isnumeric():
-        toggle(int(i), action)
+        try:
+            toggle(int(i), action)
+        except Exception as e:
+            print(f"  failed: {e}")
     elif i in ('p', '?'):
         show_dev()
     elif i == 'r':
+        rescanner()
+    elif i.startswith('via '):
+        add_gateway(i.split(None, 1)[1].strip())
         rescanner()
     else:
         action = i

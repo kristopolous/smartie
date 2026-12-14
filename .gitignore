@@ -4,3 +4,5 @@ __pycache__/
 keys.json
 kasa_cache.json
 vue_tokens.json
+.via-*.sock
+config.json
