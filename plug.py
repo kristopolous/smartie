@@ -38,6 +38,7 @@ def fast_vue_auth(cached):
     a.connect_timeout = v.connect_timeout
     a.read_timeout = v.read_timeout
     a.token_updater = None
+    a.as_bearer = False
     a.max_retry_attempts = 5
     a.initial_retry_delay = 0.5
     a.max_retry_delay = 30.0
@@ -80,13 +81,77 @@ def _broadcasts():
         s.close()
     return sorted(out) or ["255.255.255.255"]
 
+def _routed_hosts():
+    """Addresses on subnets we reach through a gateway other than the default
+    route (e.g. devices on a Pi access point's own subnet). Broadcasts never
+    cross a router, so these have to be swept one address at a time."""
+    import subprocess, ipaddress
+    out = []
+    try:
+        routes = json.loads(subprocess.run(["ip", "-j", "-4", "route"], capture_output=True, text=True, timeout=2).stdout)
+        for r in routes:
+            if r.get("gateway") and r.get("dst") != "default":
+                net = ipaddress.ip_network(r["dst"], strict=False)
+                if net.num_addresses <= 1024:
+                    out += [str(h) for h in net.hosts()]
+    except Exception:
+        pass
+    return out
+
+async def _sweep(hosts, wait=1.0):
+    """Unicast the legacy Kasa discovery query (UDP 9999) at every host and
+    return the addresses that answer."""
+    if not hosts:
+        return set()
+    key, pkt = 171, bytearray()
+    for b in b'{"system":{"get_sysinfo":{}}}':
+        key ^= b
+        pkt.append(key)
+    seen = set()
+    class Proto(asyncio.DatagramProtocol):
+        def datagram_received(self, data, addr):
+            seen.add(addr[0])
+        def error_received(self, exc):
+            pass
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Proto, local_addr=("0.0.0.0", 0))
+    try:
+        for _ in range(2):
+            for h in hosts:
+                transport.sendto(bytes(pkt), (h, 9999))
+            await asyncio.sleep(wait / 2)
+    finally:
+        transport.close()
+    return seen
+
 def discover_kasa(force_rescan=False):
     async def run():
         from kasa import Discover, Device, DeviceConfig, Credentials  # lazy: kasa import is slow
+        global _kasa_cred
+        kasa_creds = (load_json(os.path.join(BASE, "keys.json")) or {}).get("tplink_kasa") or {}
+        if kasa_creds:
+            _kasa_cred = Credentials(username=kasa_creds["username"], password=kasa_creds["password"])
+        by_type = lambda d: (0 if "Plug" in str(d.device_type) else 1, [int(p) for p in d.host.split(".")])
+        # Fast path: ask the hosts we already know about directly. Each answers
+        # in ~100ms, whereas a broadcast always burns its whole window. If any
+        # of them is missing, fall through to the broadcast to re-learn the LAN.
+        # New devices are picked up by a rescan (r).
+        cached = [d["host"] for d in load_json(KASA_CACHE) or [] if d.get("host")]
+        async def probe(host):
+            try:
+                dev = await Discover.discover_single(host, credentials=_kasa_cred, discovery_timeout=1)
+                if _kasa_cred:
+                    await dev.update()
+                return dev
+            except Exception:
+                return None
+        if cached and not force_rescan:
+            devs = await asyncio.gather(*(probe(h) for h in cached))
+            if all(devs):
+                return sorted(devs, key=by_type)
         # Broadcast enumerate the plug IPs. A forced rescan (r) uses a longer
         # window to sweep the subnet more thoroughly.
         timeout = 5 if force_rescan else 2
-        results = await asyncio.gather(*(
+        swept, *results = await asyncio.gather(_sweep(_routed_hosts()), *(
             Discover.discover(target=t, discovery_timeout=timeout, discovery_packets=4)
             for t in _broadcasts()
         ), return_exceptions=True)
@@ -100,13 +165,20 @@ def discover_kasa(force_rescan=False):
                 if "Plug" not in dt and "Bulb" not in dt:
                     continue
                 found.setdefault(d.host, d)
+        # Ask directly: hosts behind another router (swept), hosts we knew
+        # about that the broadcast happened to miss, and hosts whose broadcast
+        # reply carried no name. A direct query returns full info.
+        extra = (set() if isinstance(swept, Exception) else swept) | set(cached)
+        extra |= {h for h, d in found.items() if not getattr(d, "alias", None)}
+        extra = sorted(extra)
+        for h, d in zip(extra, await asyncio.gather(*(probe(h) for h in extra))):
+            dt = str(getattr(d, "device_type", ""))
+            if d is not None and ("Plug" in dt or "Bulb" in dt):
+                found[h] = d
         # The broadcast is unreliable for name/on-state on KLAP (EP10) plugs, so
         # auth-connect each one in parallel for a guaranteed alias, live state,
         # and a controllable object. Creds are only needed here, not at runtime.
-        global _kasa_cred
-        kasa_creds = (load_json(os.path.join(BASE, "keys.json")) or {}).get("tplink_kasa") or {}
-        if kasa_creds:
-            _kasa_cred = Credentials(username=kasa_creds["username"], password=kasa_creds["password"])
+        if _kasa_cred:
             cred = _kasa_cred
             async def conn(host):
                 try:
@@ -116,7 +188,7 @@ def discover_kasa(force_rescan=False):
                 except Exception:
                     return found[host]
             found = dict(zip(found, await asyncio.gather(*(conn(h) for h in found))))
-        devices = sorted(found.values(), key=lambda d: (0 if "Plug" in str(d.device_type) else 1, [int(p) for p in d.host.split(".")]))
+        devices = sorted(found.values(), key=by_type)
         with open(KASA_CACHE, "w") as f:
             json.dump([{"host": d.host, "alias": d.alias} for d in devices], f, indent=2)
         return devices
@@ -138,8 +210,10 @@ def collect_devices(rescan=False):
     async def run():
         want_kasa = "kasa" in namespace or namespace == ["all"]
         want_vue = "vue" in namespace or namespace == ["all"]
-        kasa_task = asyncio.to_thread(discover_kasa, rescan) if want_kasa else None
-        vue_task = asyncio.to_thread(vue_devices) if want_vue else None
+        # create_task so both start now; a bare to_thread() coroutine doesn't
+        # run until awaited, which made these two sequential.
+        kasa_task = asyncio.create_task(asyncio.to_thread(discover_kasa, rescan)) if want_kasa else None
+        vue_task = asyncio.create_task(asyncio.to_thread(vue_devices)) if want_vue else None
         try:
             vue_devs = [("vue", d) for d in await vue_task] if vue_task else []
         except Exception as e:
