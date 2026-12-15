@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-import sys, asyncio, json, os, time
+import sys, json, os, time
+asyncio = None  # imported in main(): the thin client never needs it (~45ms)
 action = None
 BASE = os.path.dirname(__file__) or "."
 KASA_CACHE = os.path.join(BASE, "kasa_cache.json")
 TOKENS_FILE = os.path.join(BASE, "vue_tokens.json")
 CONFIG_FILE = os.path.join(BASE, "config.json")
+SOCK = os.path.join(BASE, ".plug.sock")
 
 v = None
 creds = None
@@ -290,12 +292,7 @@ def parse_namespace(argv):
 
 argv = list(sys.argv[1:])
 namespace = parse_namespace(argv)
-new_gateway = False
-if "--via" in argv:
-    i = argv.index("--via")
-    add_gateway(argv[i + 1])
-    del argv[i:i + 2]
-    new_gateway = True
+active = []
 
 def collect_devices(rescan=False):
     async def run():
@@ -314,7 +311,10 @@ def collect_devices(rescan=False):
         return kasa_devs + vue_devs
     return asyncio.run(run())
 
-active = collect_devices(rescan=new_gateway)
+def _tunnels_up(gws):
+    for gw in gws:
+        gateway_tunnel(gw, {o._via["port"]: o._via["host"] for k, o in active
+                            if k == 'kasa' and (getattr(o, "_via", None) or {}).get("via") == gw})
 
 def toggle(which, action):
     kind, obj = active[which]
@@ -323,8 +323,9 @@ def toggle(which, action):
         v.update_outlet(obj.outlet, state)
     else:
         from kasa import Device, DeviceConfig  # lazy
+        via = getattr(obj, "_via", None)
         async def _toggle():
-            if _kasa_cred is None or getattr(obj, "_via", None):
+            if _kasa_cred is None or via:
                 dev, own = obj, False
             else:
                 # Discovery objects are bound to a closed event loop, so reconnect
@@ -337,10 +338,43 @@ def toggle(which, action):
                     await (dev.turn_off() if dev.is_on else dev.turn_on())
                 else:
                     await (dev.turn_on() if action == 'on' else dev.turn_off())
+                try:
+                    await obj.update()  # so the list shows the new state
+                except Exception:
+                    pass
             finally:
                 # also for reused objects: their socket is tied to this loop
                 await dev.disconnect()
-        asyncio.run(_toggle())
+                if own:
+                    await obj.disconnect()
+        try:
+            asyncio.run(_toggle())
+        except Exception:
+            if not via:
+                raise
+            _tunnels_up({via["via"]})  # tunnel to the gateway expired: reopen, retry
+            asyncio.run(_toggle())
+
+def refresh_kasa():
+    """Re-read live state from every Kasa device (in parallel)."""
+    devs = [o for k, o in active if k == 'kasa']
+    async def one(obj):
+        try:
+            await asyncio.wait_for(obj.update(), 3)
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                await obj.disconnect()
+            except Exception:
+                pass
+    async def run():
+        return await asyncio.gather(*(one(o) for o in devs))
+    if not devs:
+        return
+    ok = asyncio.run(run())
+    _tunnels_up({o._via["via"] for o, good in zip(devs, ok) if not good and getattr(o, "_via", None)})
 
 def close_kasa():
     async def run():
@@ -354,67 +388,215 @@ def close_kasa():
     if kasa_present:
         asyncio.run(run())
 
-def rescanner():
+def rescan():
     global active
-    print("Rescanning network for Kasa devices...")
     fresh = discover_kasa(force_rescan=True)
     vue_devs = [(k, o) for k, o in active if k == 'vue']
-    alldevs = vue_devs + [("kasa", p) for p in fresh]
+    alldevs = [("kasa", p) for p in fresh] + vue_devs
     active = [d for d in alldevs if namespace == ["all"] or d[0] in namespace]
-    show_dev()
 
-def process(i):
-    global action
-    if i.isnumeric():
-        try:
-            toggle(int(i), action)
-        except Exception as e:
-            print(f"  failed: {e}")
-    elif i in ('p', '?'):
-        show_dev()
-    elif i == 'r':
-        rescanner()
-    elif i.startswith('via '):
-        add_gateway(i.split(None, 1)[1].strip())
-        rescanner()
-    else:
-        action = i
-        print(f"action set to {i}")
-
-def show_dev():
-    labels = {'vue': 'emporia', 'kasa': 'kasa'}
-    last = None
+def describe():
+    """The device list as plain data: what gets printed, and what --serve sends."""
+    out = []
     for i, (kind, obj) in enumerate(active):
         if kind == 'kasa':
             section = "smart bulbs" if "Bulb" in str(getattr(obj, "device_type", "")) else "smart plugs"
         else:
-            section = labels[kind]
-        if section != last:
-            if last is not None:
-                print()
-            if kind == 'kasa':
-                print(f"  {section}")
-            else:
-                print(f"  {section}:")
-            last = section
+            section = "emporia:"
         try:
             on = bool(obj.outlet.outlet_on) if kind == 'vue' else bool(obj.is_on)
         except Exception:
             on = None  # not yet refreshed (fresh discovery); show neutral marker
         name = obj.device_name if kind == 'vue' else (obj.alias or f"kasa@{obj.host}")
-        mark = '\u25A3' if on else ('\u25A1' if on is None else '\u25A2')
-        print("    {} {} {}".format(i, mark, name))
+        out.append({"index": i, "section": section, "name": name, "on": on})
+    return out
 
-show_dev()
+def render(items):
+    last = None
+    for d in items:
+        if d["section"] != last:
+            if last is not None:
+                print()
+            print(f"  {d['section']}")
+            last = d["section"]
+        mark = '▣' if d["on"] else ('□' if d["on"] is None else '▢')
+        print("    {} {} {}".format(d["index"], mark, d["name"]))
 
-if len(argv) > 1:
-    for i in argv:
-        process(i)
-else:
-    while True:
+# ---- server: keep the devices in memory and answer JSON-RPC on a unix socket
+
+def rpc(method, **params):
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(60)
+    s.connect(SOCK)
+    with s, s.makefile("rw") as f:
+        f.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+        f.flush()
+        resp = json.loads(f.readline())
+    if "error" in resp:
+        raise RuntimeError(resp["error"]["message"])
+    return resp["result"]
+
+KASA_POLL, VUE_POLL = 10, 60  # seconds between background state refreshes
+
+def serve():
+    global active
+    import socket, threading
+    try:
+        rpc("list")
+        sys.exit("plug.py --serve is already running")
+    except (OSError, ValueError):
+        pass
+    active = collect_devices()
+    lock = threading.Lock()  # one thing at a time touches the devices
+
+    def poll():
+        last_vue = time.time()
+        while True:
+            time.sleep(KASA_POLL)
+            try:
+                with lock:
+                    refresh_kasa()
+                if time.time() - last_vue >= VUE_POLL and any(k == 'vue' for k, _ in active):
+                    last_vue = time.time()
+                    # also renews the Emporia login when its token is about to expire
+                    fresh = {d.device_gid: d for d in vue_devices()}
+                    with lock:
+                        active[:] = [(k, fresh.get(o.device_gid, o)) if k == 'vue' else (k, o) for k, o in active]
+            except Exception as e:
+                print(f"  refresh failed: {e}", file=sys.stderr)
+    threading.Thread(target=poll, daemon=True).start()
+
+    def handle(method, params):
+        if method == "toggle":
+            i = params["index"]
+            if not 0 <= i < len(active):
+                raise ValueError(f"no device {i}")
+            toggle(i, params.get("action"))
+            return describe()[i]
+        if method == "rescan":
+            rescan()
+        elif method == "via":
+            add_gateway(params["host"])
+            rescan()
+        elif method != "list":
+            raise ValueError(f"unknown method {method}")
+        return describe()
+
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    srv = socket.socket(socket.AF_UNIX)
+    old = os.umask(0o077)
+    srv.bind(SOCK)
+    os.umask(old)
+    srv.listen(8)
+    print(f"serving {len(active)} devices on {SOCK}", flush=True)
+    try:
+        while True:
+            conn, _ = srv.accept()
+            conn.settimeout(5)
+            try:
+                with conn, conn.makefile("rw") as f:
+                    req = {}
+                    try:
+                        req = json.loads(f.readline())
+                        with lock:
+                            resp = {"result": handle(req.get("method"), req.get("params") or {})}
+                    except Exception as e:
+                        resp = {"error": {"code": -32000, "message": str(e) or type(e).__name__}}
+                    f.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), **resp}) + "\n")
+                    f.flush()
+            except OSError:
+                pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        os.unlink(SOCK)
+        close_kasa()
+
+# ---- front end: the same commands either way, run here or sent to the server
+
+class Local:
+    def list(self):
+        return describe()
+    def toggle(self, i, action):
+        toggle(i, action)
+    def rescan(self):
+        rescan()
+        return describe()
+    def via(self, host):
+        add_gateway(host)
+        return self.rescan()
+
+class Remote:
+    def list(self):
+        return rpc("list")
+    def toggle(self, i, action):
+        rpc("toggle", index=i, action=action)
+    def rescan(self):
+        return rpc("rescan")
+    def via(self, host):
+        return rpc("via", host=host)
+
+def process(be, i):
+    global action
+    if i.isnumeric():
         try:
-            process(input("> "))
-        except (EOFError, KeyboardInterrupt):
-            print("\nAlright! Bye bye")
-            break
-close_kasa()
+            be.toggle(int(i), action)
+        except Exception as e:
+            print(f"  failed: {e}")
+    elif i in ('p', '?'):
+        render(be.list())
+    elif i == 'r':
+        print("Rescanning network for Kasa devices...")
+        render(be.rescan())
+    elif i.startswith('via '):
+        print("Rescanning network for Kasa devices...")
+        render(be.via(i.split(None, 1)[1].strip()))
+    else:
+        action = i
+        print(f"action set to {i}")
+
+def main():
+    global asyncio, active
+    new_gateway = None
+    if "--via" in argv:
+        i = argv.index("--via")
+        new_gateway = argv[i + 1]
+        del argv[i:i + 2]
+    serving = "--serve" in argv
+    if serving:
+        argv.remove("--serve")
+
+    be = None
+    if not serving and namespace == ["all"]:
+        # A running `plug.py --serve` already holds every device: just ask it.
+        try:
+            items = rpc("via", host=new_gateway) if new_gateway else rpc("list")
+            be = Remote()
+        except (OSError, ValueError):
+            pass
+    if be is None:
+        import asyncio
+        if new_gateway:
+            add_gateway(new_gateway)
+        if serving:
+            return serve()
+        active = collect_devices(rescan=bool(new_gateway))
+        be, items = Local(), describe()
+
+    render(items)
+    if argv:
+        for i in argv:
+            process(be, i)
+    else:
+        while True:
+            try:
+                process(be, input("> "))
+            except (EOFError, KeyboardInterrupt):
+                print("\nAlright! Bye bye")
+                break
+    if isinstance(be, Local):
+        close_kasa()
+
+main()

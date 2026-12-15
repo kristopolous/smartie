@@ -6,3 +6,4 @@ kasa_cache.json
 vue_tokens.json
 .via-*.sock
 config.json
+.plug.sock
