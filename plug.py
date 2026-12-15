@@ -293,6 +293,7 @@ def parse_namespace(argv):
 argv = list(sys.argv[1:])
 namespace = parse_namespace(argv)
 active = []
+LOCK = None  # threading.Lock, set in main(): one thing at a time touches the devices
 
 def collect_devices(rescan=False):
     async def run():
@@ -376,6 +377,98 @@ def refresh_kasa():
     ok = asyncio.run(run())
     _tunnels_up({o._via["via"] for o, good in zip(devs, ok) if not good and getattr(o, "_via", None)})
 
+# ---- notifications: flash a bulb in a colour, then put it back as it was
+
+COLORS = {"red": (0, 100), "orange": (30, 100), "yellow": (60, 100), "green": (120, 100),
+          "cyan": (180, 100), "blue": (240, 100), "purple": (275, 100), "pink": (320, 100),
+          "white": (0, 0)}
+_LIGHT_KEYS = ("hue", "saturation", "color_temp", "brightness")
+
+def parse_color(color):
+    """A colour name, or a hue in degrees (0-360)."""
+    color = str(color or "red").lower()
+    if color in COLORS:
+        return COLORS[color]
+    try:
+        return (int(color) % 360, 100)
+    except ValueError:
+        raise ValueError(f"unknown colour {color!r} (try {', '.join(COLORS)} or a hue 0-360)")
+
+def resolve(target):
+    """Device index from a number or a (case-insensitive) device name."""
+    if str(target).isnumeric():
+        i = int(target)
+        if not 0 <= i < len(active):
+            raise ValueError(f"no device {i}")
+        return i
+    hits = [d["index"] for d in describe() if d["name"].lower() == str(target).lower()]
+    if not hits:
+        raise ValueError(f"no device named {target!r}")
+    return hits[0]
+
+def bulb(i):
+    kind, obj = active[i]
+    if kind != 'kasa' or "Bulb" not in str(getattr(obj, "device_type", "")):
+        raise ValueError(f"device {i} is not a bulb")
+    return obj
+
+def _light(obj, state=None):
+    """Read (state=None) or set a bulb's raw light state. Call with LOCK held."""
+    async def run():
+        try:
+            if state is None:
+                return await obj.get_light_state()
+            return await obj._set_light_state(state, transition=0)
+        finally:
+            await obj.disconnect()
+    try:
+        return asyncio.run(run())
+    except Exception:
+        via = getattr(obj, "_via", None)
+        if not via:
+            raise
+        _tunnels_up({via["via"]})
+        return asyncio.run(run())
+
+def light_snapshot(obj):
+    """What to send later to put the bulb back exactly as it is now. For a
+    bulb that is off, that includes the state it would switch on with."""
+    st = _light(obj)
+    src = st if st.get("on_off") else st.get("dft_on_state", {})
+    return {"on_off": 1 if st.get("on_off") else 0, **{k: src[k] for k in _LIGHT_KEYS if k in src}}
+
+def light_restore(obj, saved):
+    """Undo a notification. Call with LOCK held."""
+    if saved["on_off"]:
+        _light(obj, saved)
+    else:
+        # A bulb only remembers "what to switch on as" from a state it was
+        # actually on in, so show the old state for an instant, then go dark.
+        _light(obj, {**saved, "on_off": 1})
+        _light(obj, {"on_off": 0})
+
+def flash(obj, hs, count):
+    """Blink the bulb `count` times. Takes LOCK per step, so other commands
+    can run in between."""
+    for _ in range(count):
+        with LOCK:
+            _light(obj, {"on_off": 1, "hue": hs[0], "saturation": hs[1], "color_temp": 0, "brightness": 100})
+        time.sleep(0.35)
+        with LOCK:
+            _light(obj, {"on_off": 0})
+        time.sleep(0.25)
+
+def notify_now(i, color, count):
+    """Snapshot, flash, restore: all in this thread."""
+    obj, hs = bulb(i), parse_color(color)
+    with LOCK:
+        saved = light_snapshot(obj)
+    try:
+        flash(obj, hs, count)
+    finally:
+        with LOCK:
+            light_restore(obj, saved)
+
 def close_kasa():
     async def run():
         for kind, obj in active:
@@ -448,7 +541,36 @@ def serve():
     except (OSError, ValueError):
         pass
     active = collect_devices()
-    lock = threading.Lock()  # one thing at a time touches the devices
+    lock = LOCK
+
+    # Bulbs mid-notification, by address: {"saved": state to restore, "jobs": [...]}.
+    # Overlapping notifications for one bulb queue up behind a single snapshot,
+    # so the bulb always ends up as it was before the first of them.
+    flashing = {}
+
+    def notify(i, color, count):  # LOCK held
+        obj, hs = bulb(i), parse_color(color)
+        key = _real_host(obj)
+        if key in flashing:
+            flashing[key]["jobs"].append((hs, count))
+            return
+        f = flashing[key] = {"saved": light_snapshot(obj), "jobs": [(hs, count)]}
+        def work():
+            while True:
+                with lock:
+                    if not f["jobs"]:
+                        try:
+                            light_restore(obj, f["saved"])
+                        except Exception as e:
+                            print(f"  could not restore {key}: {e}", file=sys.stderr)
+                        del flashing[key]
+                        return
+                    job = f["jobs"].pop(0)
+                try:
+                    flash(obj, *job)
+                except Exception as e:
+                    print(f"  notify {key} failed: {e}", file=sys.stderr)
+        threading.Thread(target=work, daemon=True).start()
 
     def poll():
         last_vue = time.time()
@@ -472,8 +594,17 @@ def serve():
             i = params["index"]
             if not 0 <= i < len(active):
                 raise ValueError(f"no device {i}")
-            toggle(i, params.get("action"))
+            f = flashing.get(_real_host(active[i][1])) if active[i][0] == 'kasa' else None
+            if f:
+                # mid-notification: change what it gets restored to instead
+                act = params.get("action")
+                f["saved"]["on_off"] = (0 if f["saved"]["on_off"] else 1) if act is None else int(act == 'on')
+            else:
+                toggle(i, params.get("action"))
             return describe()[i]
+        if method == "notify":
+            notify(resolve(params["target"]), params.get("color"), int(params.get("count") or 3))
+            return "ok"
         if method == "rescan":
             rescan()
         elif method == "via":
@@ -490,6 +621,8 @@ def serve():
     srv.bind(SOCK)
     os.umask(old)
     srv.listen(8)
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so `kill` cleans up too
     print(f"serving {len(active)} devices on {SOCK}", flush=True)
     try:
         while True:
@@ -508,7 +641,7 @@ def serve():
                     f.flush()
             except OSError:
                 pass
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
     finally:
         os.unlink(SOCK)
@@ -558,7 +691,7 @@ def process(be, i):
         print(f"action set to {i}")
 
 def main():
-    global asyncio, active
+    global asyncio, active, LOCK
     new_gateway = None
     if "--via" in argv:
         i = argv.index("--via")
@@ -567,6 +700,24 @@ def main():
     serving = "--serve" in argv
     if serving:
         argv.remove("--serve")
+
+    if argv and argv[0] == "notify":
+        # plug.py notify <index or name> [colour] [times]
+        if len(argv) < 2:
+            sys.exit("usage: plug.py notify <index or name> [colour] [times]")
+        target, color, count = argv[1], (argv[2:3] or ["red"])[0], int((argv[3:4] or [3])[0])
+        try:
+            try:
+                rpc("notify", target=target, color=color, count=count)
+            except OSError:  # no server: do it here, the slow way
+                import asyncio, threading
+                LOCK = threading.Lock()
+                active = collect_devices()
+                notify_now(resolve(target), color, count)
+                close_kasa()
+        except (RuntimeError, ValueError) as e:
+            sys.exit(f"notify failed: {e}")
+        return
 
     be = None
     if not serving and namespace == ["all"]:
@@ -577,7 +728,8 @@ def main():
         except (OSError, ValueError):
             pass
     if be is None:
-        import asyncio
+        import asyncio, threading
+        LOCK = threading.Lock()
         if new_gateway:
             add_gateway(new_gateway)
         if serving:
